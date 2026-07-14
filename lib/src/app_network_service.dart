@@ -4,36 +4,60 @@
 import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
 import 'package:fluttertoast/fluttertoast.dart';
 import 'package:network_module/src/local_storage.dart';
+import 'package:network_module/src/network_config.dart';
 import 'package:network_module/src/response_data.dart';
-import 'package:network_module/src/server_variables.dart';
 import 'package:network_module/src/token_enum.dart';
 import 'package:get_storage/get_storage.dart';
 
 
 class AppNetworkService {
-  AppNetworkService._internal() {
-    initialization();
+  AppNetworkService._internal(this._config) {
+    _baseUrl = _config.baseUrl;
+    _initFuture = _initialize();
   }
 
   static AppNetworkService? _instance;
-  static AppNetworkService get instance {
-    _instance ??= AppNetworkService._internal();
-    return _instance!;
+
+  /// Must be called once, before [instance] is first accessed (typically in
+  /// `main()`), with the environment values owned by the app: base URL,
+  /// tokens, and branch identifier.
+  static void configure(NetworkConfig config) {
+    _instance = AppNetworkService._internal(config);
   }
 
-  String _BASE_URL = baseApiUrl;
-  String _TOKEN = "";
+  static AppNetworkService get instance {
+    final instance = _instance;
+    if (instance == null) {
+      throw StateError(
+        'AppNetworkService.configure() must be called before AppNetworkService.instance is used.',
+      );
+    }
+    return instance;
+  }
+
+  /// Optional hook the consuming app can set to react to a 401 (e.g. navigate to login).
+  static void Function()? onUnauthorized;
+
+  final NetworkConfig _config;
+  late String _baseUrl;
+  String _token = "";
   final LocalStorage _localStorage = LocalStorage();
   late final Dio dio;
+  late final Future<void> _initFuture;
 
-  String get baseUrl => _BASE_URL;
-  String get token => _TOKEN;
+  /// Resolves once [dio] has been fully initialized. Awaited internally by
+  /// every request method so calls made immediately after app start never
+  /// race the async setup in [_initialize].
+  Future<void> get ready => _initFuture;
+
+  String get baseUrl => _baseUrl;
+  String get token => _token;
 
   void switchBaseUrl(String newUrl) {
-    _BASE_URL = newUrl;
+    _baseUrl = newUrl;
     dio.options.baseUrl = newUrl;
     if (kDebugMode) {
       print('Base URL switched to: $newUrl');
@@ -42,18 +66,18 @@ class AppNetworkService {
 
   void updateToken(TokenEnum tokenEnum) {
     switch (tokenEnum) {
-      case TokenEnum.BRANCH_TOKEN:
-        _TOKEN = branchToken;
+      case TokenEnum.branchToken:
+        _token = _config.branchToken;
         break;
-      case TokenEnum.LOCAL_TOKEN:
+      case TokenEnum.localToken:
         final token = _localStorage.getToken();
-        _TOKEN = token != null ? "Bearer $token" : "";
+        _token = token != null ? "Bearer $token" : "";
         break;
-      case TokenEnum.OTP_TOKEN:
-        _TOKEN = otpToken;
+      case TokenEnum.otpToken:
+        _token = _config.otpToken;
         break;
-      case TokenEnum.NO_TOKEN:
-        _TOKEN = "";
+      case TokenEnum.noToken:
+        _token = "";
         break;
     }
 
@@ -64,24 +88,24 @@ class AppNetworkService {
   }
 
   void useMasterUrlForBranch() {
-    switchBaseUrl(baseApiUrl);
-    updateToken(TokenEnum.BRANCH_TOKEN);
+    switchBaseUrl(_config.baseUrl);
+    updateToken(TokenEnum.branchToken);
   }
 
   void useOtpUrl(String otpUrl) {
     switchBaseUrl(otpUrl);
-    updateToken(TokenEnum.OTP_TOKEN);
+    updateToken(TokenEnum.otpToken);
   }
 
   void useMasterUrlForLocal() {
-    switchBaseUrl(baseApiUrl);
-    updateToken(TokenEnum.LOCAL_TOKEN);
+    switchBaseUrl(_config.baseUrl);
+    updateToken(TokenEnum.localToken);
   }
 
-  void initialization() async {
+  Future<void> _initialize() async {
     await GetStorage.init();
     final option = BaseOptions(
-      baseUrl: _BASE_URL,
+      baseUrl: _baseUrl,
       connectTimeout: const Duration(seconds: 60),
       receiveTimeout: const Duration(seconds: 60),
       headers: initHeader(),
@@ -139,8 +163,8 @@ class AppNetworkService {
         "Content-Type": "application/json",
       };
 
-      if (_TOKEN.isNotEmpty) {
-        headers['Authorization'] = _TOKEN;
+      if (_token.isNotEmpty) {
+        headers['Authorization'] = _token;
       }
 
       return headers;
@@ -204,7 +228,7 @@ class AppNetworkService {
       switch (statusCode) {
         case 401:
           WidgetsBinding.instance.addPostFrameCallback((_) {
-            // _handleUnauthorized();
+            _handleUnauthorized();
           });
           return ResponseData(
             error: true,
@@ -272,6 +296,7 @@ class AppNetworkService {
 
   Future<ResponseData> get<T>(String path, {Map<String, dynamic>? queryParameters}) async {
     try {
+      await _initFuture;
       final response = await dio.get(path, queryParameters: queryParameters);
 
       if (_isSuccessResponse(response.statusCode)) {
@@ -300,6 +325,7 @@ class AppNetworkService {
 
   Future<ResponseData> post<T>(String path, {dynamic body, Map<String, dynamic>? queryParameters}) async {
     try {
+      await _initFuture;
       dynamic requestData = body;
 
       if (body is Map<String, String>) {
@@ -313,7 +339,7 @@ class AppNetworkService {
         options: Options(
           headers: {
             ...dio.options.headers,
-            'branch-name': BRANCH,
+            'branch-name': _config.branch,
           },
         ),
       );
@@ -344,6 +370,7 @@ class AppNetworkService {
 
   Future<ResponseData> put<T>(String path, {dynamic body, Map<String, dynamic>? queryParameters}) async {
     try {
+      await _initFuture;
       dynamic requestData = body;
 
       if (body is Map<String, String>) {
@@ -357,7 +384,7 @@ class AppNetworkService {
         options: Options(
           headers: {
             ...dio.options.headers,
-            'branch-name': BRANCH,
+            'branch-name': _config.branch,
           },
         ),
       );
@@ -388,6 +415,7 @@ class AppNetworkService {
 
   Future<ResponseData> delete<T>(String path, {dynamic body, Map<String, dynamic>? queryParameters}) async {
     try {
+      await _initFuture;
       final response = await dio.delete(
         path,
         data: body,
@@ -395,7 +423,7 @@ class AppNetworkService {
         options: Options(
           headers: {
             ...dio.options.headers,
-            'branch-name': BRANCH,
+            'branch-name': _config.branch,
           },
         ),
       );
@@ -445,9 +473,8 @@ class AppNetworkService {
   }
 
   Future<ResponseData> postMultipart<T>(String path, {required FormData formData}) async {
-
-
     try {
+      await _initFuture;
       final response = await dio.post(
         path,
         data: formData,
@@ -455,7 +482,7 @@ class AppNetworkService {
           headers: {
             ...dio.options.headers,
             'Content-Type': 'multipart/form-data',
-            'branch-name': BRANCH,
+            'branch-name': _config.branch,
           },
         ),
       );
@@ -485,6 +512,7 @@ class AppNetworkService {
   }
   Future<ResponseData> putMultipart<T>(String path, {required FormData formData}) async {
     try {
+      await _initFuture;
       final response = await dio.put(
         path,
         data: formData,
@@ -492,7 +520,7 @@ class AppNetworkService {
           headers: {
             ...dio.options.headers,
             'Content-Type': 'multipart/form-data',
-            'branch-name': BRANCH,
+            'branch-name': _config.branch,
           },
         ),
       );
@@ -521,14 +549,11 @@ class AppNetworkService {
     }
   }
 
-  void _handleUnauthorized({required Function onNavigate, required GlobalKey<NavigatorState> navigatorKey}) {
+  void _handleUnauthorized() {
     try {
       _localStorage.eraseData();
       useMasterUrlForBranch();
-      final context = navigatorKey.currentContext;
-      if (context != null) {
-        onNavigate();
-      }
+      onUnauthorized?.call();
     } catch (e) {
       if (kDebugMode) print('Error handling unauthorized: $e');
     }
