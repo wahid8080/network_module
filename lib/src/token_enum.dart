@@ -1,0 +1,8 @@
+
+
+enum TokenEnum{
+  BRANCH_TOKEN,
+  LOCAL_TOKEN,
+  OTP_TOKEN,
+  NO_TOKEN
+}
